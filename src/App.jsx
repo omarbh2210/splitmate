@@ -1,61 +1,35 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+import { supabase } from './supabaseClient';
 
-function encodeState(payload) {
-  const json = JSON.stringify(payload);
-  const utf8Bytes = encodeURIComponent(json).replace(
-    /%([0-9A-F]{2})/g,
-    (_, hex) => String.fromCharCode(parseInt(hex, 16))
-  );
-  return btoa(utf8Bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function slugifyRoom(name) {
+  const base = (name || 'group')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const suffix = Math.random().toString(36).substring(2, 6);
+  return `${base || 'room'}-${suffix}`;
 }
 
-function decodeState(encoded) {
-  const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-  const binary = atob(padded);
-  const json = decodeURIComponent(
-    Array.from(binary, (ch) => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0')).join('')
-  );
-  return JSON.parse(json);
-}
-
-function loadInitialGroup() {
-  const hash = window.location.hash;
-  if (hash.startsWith('#data=')) {
-    try {
-      const parsed = decodeState(hash.slice(6));
-      if (Array.isArray(parsed.members) && parsed.members.length >= 2) {
-        return {
-          groupName: parsed.groupName || 'Shared Group',
-          members: parsed.members,
-          expenses: Array.isArray(parsed.expenses) ? parsed.expenses : [],
-        };
-      }
-    } catch (err) {
-      console.error('Invalid share link:', err);
-    }
-  }
-  const saved = localStorage.getItem('splitmate_group_v2');
-  if (saved) {
-    try {
-      return JSON.parse(saved);
-    } catch {
-      return null;
-    }
-  }
-  return null;
+function getRoomCodeFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get('room') || localStorage.getItem('splitmate_last_room') || '';
 }
 
 export default function App() {
-  const [group, setGroup] = useState(loadInitialGroup);
+  const [roomCode, setRoomCode] = useState(getRoomCodeFromUrl);
+  const [group, setGroup] = useState(null);
+  const [loading, setLoading] = useState(Boolean(getRoomCodeFromUrl()));
+  const [errorMsg, setErrorMsg] = useState('');
+
   const [currentUser, setCurrentUser] = useState(
     () => sessionStorage.getItem('splitmate_active_user') || ''
   );
 
-  // Setup form state (when no group exists yet)
+  // Setup form state (when creating a new room)
   const [setupGroupName, setSetupGroupName] = useState('');
   const [setupNameInput, setSetupNameInput] = useState('');
   const [setupMembers, setSetupMembers] = useState([]);
+  const [creating, setCreating] = useState(false);
 
   // "Who are you?" join-as-new input
   const [joiningName, setJoiningName] = useState('');
@@ -67,14 +41,72 @@ export default function App() {
   const [paidBy, setPaidBy] = useState('');
   const [copied, setCopied] = useState(false);
 
-  // Sync group to localStorage
-  useEffect(() => {
-    if (group) {
-      localStorage.setItem('splitmate_group_v2', JSON.stringify(group));
-    } else {
-      localStorage.removeItem('splitmate_group_v2');
+  const fetchGroup = useCallback(async (code) => {
+    if (!code) {
+      setLoading(false);
+      return;
     }
-  }, [group]);
+    const { data, error } = await supabase
+      .from('groups')
+      .select('*')
+      .eq('room_code', code)
+      .maybeSingle();
+
+    if (error) {
+      setErrorMsg('Could not connect to database. Check your Supabase keys.');
+    } else if (!data) {
+      setErrorMsg('Room not found. Create a new group below.');
+      localStorage.removeItem('splitmate_last_room');
+      window.history.replaceState(null, '', window.location.pathname);
+      setRoomCode('');
+      setGroup(null);
+    } else {
+      setErrorMsg('');
+      setGroup({
+        roomCode: data.room_code,
+        groupName: data.group_name,
+        members: data.members || [],
+        expenses: data.expenses || [],
+      });
+      localStorage.setItem('splitmate_last_room', data.room_code);
+    }
+    setLoading(false);
+  }, []);
+
+  // Initial load + realtime subscription for live updates across devices
+  useEffect(() => {
+    if (!roomCode) {
+      setLoading(false);
+      return;
+    }
+    fetchGroup(roomCode);
+
+    const channel = supabase
+      .channel(`room-${roomCode}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'groups',
+          filter: `room_code=eq.${roomCode}`,
+        },
+        (payload) => {
+          const updated = payload.new;
+          setGroup({
+            roomCode: updated.room_code,
+            groupName: updated.group_name,
+            members: updated.members || [],
+            expenses: updated.expenses || [],
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [roomCode, fetchGroup]);
 
   // Keep default payer aligned with identified user
   useEffect(() => {
@@ -93,6 +125,23 @@ export default function App() {
     sessionStorage.removeItem('splitmate_active_user');
   };
 
+  const saveGroupToDb = async (updatedGroup) => {
+    setGroup(updatedGroup); // Optimistic UI update
+    const { error } = await supabase
+      .from('groups')
+      .update({
+        group_name: updatedGroup.groupName,
+        members: updatedGroup.members,
+        expenses: updatedGroup.expenses,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('room_code', updatedGroup.roomCode);
+
+    if (error) {
+      setErrorMsg('Failed to sync change. Check your internet connection.');
+    }
+  };
+
   // --- STEP 1: ONBOARDING SETUP HANDLERS ---
   const handleAddSetupMember = (e) => {
     e.preventDefault();
@@ -102,39 +151,68 @@ export default function App() {
     setSetupNameInput('');
   };
 
-  const handleStartGroup = (e) => {
+  const handleStartGroup = async (e) => {
     e.preventDefault();
-    if (setupMembers.length < 2) return;
-    const newGroup = {
-      groupName: setupGroupName.trim() || 'Shared Flat',
+    if (setupMembers.length < 2 || creating) return;
+    setCreating(true);
+    setErrorMsg('');
+
+    const name = setupGroupName.trim() || 'Shared Flat';
+    const code = slugifyRoom(name);
+
+    const { error } = await supabase.from('groups').insert({
+      room_code: code,
+      group_name: name,
       members: setupMembers,
       expenses: [],
-    };
-    setGroup(newGroup);
+    });
+
+    setCreating(false);
+
+    if (error) {
+      setErrorMsg(`Could not create group: ${error.message}`);
+      return;
+    }
+
+    window.history.replaceState(null, '', `?room=${code}`);
+    localStorage.setItem('splitmate_last_room', code);
+    setRoomCode(code);
+    setGroup({
+      roomCode: code,
+      groupName: name,
+      members: setupMembers,
+      expenses: [],
+    });
   };
 
   // --- STEP 2: "WHO ARE YOU?" JOIN HANDLER ---
-  const handleJoinAsNew = (e) => {
+  const handleJoinAsNew = async (e) => {
     e.preventDefault();
     const trimmed = joiningName.trim();
     if (!trimmed || !group) return;
     if (!group.members.includes(trimmed)) {
-      setGroup({ ...group, members: [...group.members, trimmed] });
+      await saveGroupToDb({
+        ...group,
+        members: [...group.members, trimmed],
+      });
     }
     selectIdentity(trimmed);
     setJoiningName('');
   };
 
   // --- STEP 3: MAIN APP HANDLERS ---
-  const handleAddMember = (e) => {
+  const handleAddMember = async (e) => {
     e.preventDefault();
     const trimmed = newMember.trim();
     if (!trimmed || group.members.includes(trimmed)) return;
-    setGroup({ ...group, members: [...group.members, trimmed] });
+    await saveGroupToDb({
+      ...group,
+      members: [...group.members, trimmed],
+    });
     setNewMember('');
   };
 
-  const handleAddExpense = (e) => {
+  const handleAddExpense = async (e) => {
     e.preventDefault();
     const value = parseFloat(amount);
     if (!title.trim() || isNaN(value) || value <= 0 || !paidBy) return;
@@ -159,39 +237,52 @@ export default function App() {
       createdAt: `${formattedDate} · ${formattedTime}`,
     };
 
-    setGroup({ ...group, expenses: [newExpense, ...group.expenses] });
+    await saveGroupToDb({
+      ...group,
+      expenses: [newExpense, ...group.expenses],
+    });
     setTitle('');
     setAmount('');
   };
 
-  const handleDeleteExpense = (id) => {
-    setGroup({
+  const handleDeleteExpense = async (id) => {
+    await saveGroupToDb({
       ...group,
       expenses: group.expenses.filter((exp) => exp.id !== id),
     });
   };
 
   const handleCopyShareLink = async () => {
-    const encoded = encodeState(group);
-    const url = `${window.location.origin}${window.location.pathname}#data=${encoded}`;
-    window.history.replaceState(null, '', `#data=${encoded}`);
+    const url = `${window.location.origin}${window.location.pathname}?room=${group.roomCode}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      prompt('Copy this share link:', url);
+      prompt('Copy this room link:', url);
     }
   };
 
-  const handleResetGroup = () => {
-    if (!window.confirm('Start a brand new group? This clears local data.')) return;
+  const handleLeaveOrNewGroup = () => {
+    if (!window.confirm('Leave this room and start or open another group?')) return;
     window.history.replaceState(null, '', window.location.pathname);
+    localStorage.removeItem('splitmate_last_room');
     switchUser();
+    setRoomCode('');
     setGroup(null);
     setSetupGroupName('');
     setSetupMembers([]);
   };
+
+  if (loading) {
+    return (
+      <div style={styles.container}>
+        <p style={{ textAlign: 'center', marginTop: '60px', color: '#64748b' }}>
+          Loading group...
+        </p>
+      </div>
+    );
+  }
 
   // SCREEN 1: Create Group & Enter Names
   if (!group) {
@@ -199,8 +290,10 @@ export default function App() {
       <div style={styles.container}>
         <header style={styles.header}>
           <h1 style={styles.title}>SplitMate</h1>
-          <p style={styles.subtitle}>Create a group & enter everyone&apos;s name to begin</p>
+          <p style={styles.subtitle}>Create a live shared group & enter names to begin</p>
         </header>
+
+        {errorMsg && <div style={styles.errorBanner}>{errorMsg}</div>}
 
         <section style={styles.card}>
           <h2 style={styles.sectionTitle}>1. Group Name</h2>
@@ -246,17 +339,19 @@ export default function App() {
           <button
             type="button"
             onClick={handleStartGroup}
-            disabled={setupMembers.length < 2}
+            disabled={setupMembers.length < 2 || creating}
             style={{
               ...styles.primaryBtn,
               width: '100%',
               marginTop: '16px',
-              opacity: setupMembers.length < 2 ? 0.5 : 1,
+              opacity: setupMembers.length < 2 || creating ? 0.5 : 1,
             }}
           >
-            {setupMembers.length < 2
+            {creating
+              ? 'Creating room...'
+              : setupMembers.length < 2
               ? 'Add at least 2 people to start'
-              : `Continue to ${setupGroupName.trim() || 'Group'} →`}
+              : `Create ${setupGroupName.trim() || 'Group'} →`}
           </button>
         </section>
       </div>
@@ -303,7 +398,7 @@ export default function App() {
     );
   }
 
-  // SCREEN 3: Main Dashboard & Expense History
+  // SCREEN 3: Main Dashboard & Live Expense History
   const totalSpent = group.expenses.reduce((sum, e) => sum + e.amount, 0);
   const equalShare = group.members.length > 0 ? totalSpent / group.members.length : 0;
 
@@ -352,7 +447,7 @@ export default function App() {
               (Switch)
             </button>
           </span>
-          <button onClick={handleResetGroup} style={styles.linkBtn} type="button">
+          <button onClick={handleLeaveOrNewGroup} style={styles.linkBtn} type="button">
             New Group
           </button>
         </div>
@@ -368,10 +463,22 @@ export default function App() {
               : 'You are settled up'}
           </strong>
         </p>
-        <button onClick={handleCopyShareLink} style={styles.shareBtn} type="button">
-          {copied ? '✓ Share Link Copied' : 'Share Group Link'}
-        </button>
+        <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+          <button onClick={handleCopyShareLink} style={styles.shareBtn} type="button">
+            {copied ? '✓ Room Link Copied' : 'Share Room Link'}
+          </button>
+          <button
+            onClick={() => fetchGroup(group.roomCode)}
+            style={styles.shareBtn}
+            type="button"
+            title="Refresh latest expenses"
+          >
+            ↻ Refresh
+          </button>
+        </div>
       </header>
+
+      {errorMsg && <div style={styles.errorBanner}>{errorMsg}</div>}
 
       {/* Log Expense */}
       <section style={styles.card}>
@@ -535,6 +642,15 @@ const styles = {
     fontWeight: 600,
     fontSize: '0.85rem',
     cursor: 'pointer',
+  },
+  errorBanner: {
+    background: '#fee2e2',
+    color: '#991b1b',
+    padding: '10px 14px',
+    borderRadius: '8px',
+    marginBottom: '14px',
+    fontSize: '0.85rem',
+    textAlign: 'center',
   },
   card: {
     background: '#ffffff',
