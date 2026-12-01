@@ -53,7 +53,12 @@ export default function App() {
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
   const [paidBy, setPaidBy] = useState('');
+  const [splitMode, setSplitMode] = useState('equal'); // 'equal' | 'direct'
+  const [owedBy, setOwedBy] = useState('');
   const [copied, setCopied] = useState(false);
+
+  // Custom partial payment amounts keyed by "from->to"
+  const [partialAmounts, setPartialAmounts] = useState({});
 
   const fetchGroup = useCallback(async (code) => {
     if (!code) {
@@ -123,8 +128,14 @@ export default function App() {
   }, [roomCode, fetchGroup]);
 
   useEffect(() => {
-    if (currentUser && group?.members.includes(currentUser)) {
+    if (!group?.members?.length) return;
+    if (currentUser && group.members.includes(currentUser)) {
       setPaidBy(currentUser);
+      const other = group.members.find((m) => m !== currentUser) || group.members[0];
+      setOwedBy((prev) => (prev && prev !== currentUser && group.members.includes(prev) ? prev : other));
+    } else if (!paidBy) {
+      setPaidBy(group.members[0]);
+      setOwedBy(group.members[1] || group.members[0]);
     }
   }, [currentUser, group]);
 
@@ -229,10 +240,13 @@ export default function App() {
     e.preventDefault();
     const value = parseFloat(amount);
     if (!title.trim() || isNaN(value) || value <= 0 || !paidBy) return;
+    if (splitMode === 'direct' && (!owedBy || owedBy === paidBy)) return;
 
     const newExpense = {
       id: Date.now(),
       type: 'expense',
+      splitMode,
+      owedBy: splitMode === 'direct' ? owedBy : null,
       title: title.trim(),
       amount: value,
       paidBy,
@@ -248,21 +262,32 @@ export default function App() {
     setAmount('');
   };
 
-  // Record a direct payment between two members
-  const handleSettleDebt = async (fromPerson, toPerson, amountStr) => {
-    const value = parseFloat(amountStr);
-    if (isNaN(value) || value <= 0) return;
+  // Record a full or partial payment between two members
+  const handleSettleDebt = async (fromPerson, toPerson, rawValue, maxOwed) => {
+    const parsed = parseFloat(rawValue);
+    if (isNaN(parsed) || parsed <= 0) return;
+    const paidAmount = Math.min(parsed, maxOwed);
+    const isPartial = paidAmount < maxOwed - 0.01;
 
     const settlementEntry = {
       id: Date.now(),
       type: 'settlement',
-      title: `${fromPerson} paid ${toPerson}`,
-      amount: value,
+      title: isPartial
+        ? `${fromPerson} paid ${toPerson} (partial of €${maxOwed.toFixed(2)})`
+        : `${fromPerson} paid ${toPerson}`,
+      amount: paidAmount,
       paidBy: fromPerson,
       paidTo: toPerson,
       addedBy: currentUser,
       createdAt: formatNow(),
     };
+
+    const key = `${fromPerson}->${toPerson}`;
+    setPartialAmounts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
 
     await saveGroupToDb({
       ...group,
@@ -426,28 +451,39 @@ export default function App() {
   // SCREEN 3: Main Dashboard & Live History
   const realExpenses = group.expenses.filter((e) => e.type !== 'settlement');
   const settlementsLog = group.expenses.filter((e) => e.type === 'settlement');
-
   const totalSpent = realExpenses.reduce((sum, e) => sum + e.amount, 0);
-  const equalShare = group.members.length > 0 ? totalSpent / group.members.length : 0;
 
-  const balances = group.members.map((person) => {
-    const paidForExpenses = realExpenses
-      .filter((exp) => exp.paidBy === person)
-      .reduce((sum, exp) => sum + exp.amount, 0);
+  // Compute net balance per person (positive = owed money, negative = owes money)
+  const netMap = Object.fromEntries(group.members.map((m) => [m, 0]));
+  const memberCount = group.members.length;
 
-    const settlementsSent = settlementsLog
-      .filter((s) => s.paidBy === person)
-      .reduce((sum, s) => sum + s.amount, 0);
+  for (const exp of realExpenses) {
+    if (exp.splitMode === 'direct' && exp.owedBy && exp.owedBy !== exp.paidBy) {
+      // Full amount paid for one specific person
+      netMap[exp.paidBy] = (netMap[exp.paidBy] || 0) + exp.amount;
+      netMap[exp.owedBy] = (netMap[exp.owedBy] || 0) - exp.amount;
+    } else if (memberCount > 0) {
+      // Split equally across all members
+      const share = exp.amount / memberCount;
+      for (const m of group.members) {
+        netMap[m] = (netMap[m] || 0) - share;
+      }
+      netMap[exp.paidBy] = (netMap[exp.paidBy] || 0) + exp.amount;
+    }
+  }
 
-    const settlementsReceived = settlementsLog
-      .filter((s) => s.paidTo === person)
-      .reduce((sum, s) => sum + s.amount, 0);
+  for (const s of settlementsLog) {
+    netMap[s.paidBy] = (netMap[s.paidBy] || 0) + s.amount;
+    netMap[s.paidTo] = (netMap[s.paidTo] || 0) - s.amount;
+  }
 
-    const net = paidForExpenses - equalShare + settlementsSent - settlementsReceived;
-    return { person, net };
-  });
+  const balances = group.members.map((person) => ({
+    person,
+    net: netMap[person] || 0,
+  }));
 
-  const myBalance = balances.find((b) => b.person === currentUser)?.net || 0;
+  const myBalance = netMap[currentUser] || 0;
+  const directRecipients = group.members.filter((m) => m !== paidBy);
 
   const calculateSettlements = () => {
     const debtors = balances.filter((b) => b.net < -0.01).map((b) => ({ ...b }));
@@ -463,6 +499,7 @@ export default function App() {
       transfers.push({
         from: debtors[i].person,
         to: creditors[j].person,
+        amountNum: settled,
         amount: settled.toFixed(2),
       });
       debtors[i].net += settled;
@@ -524,7 +561,7 @@ export default function App() {
         <form onSubmit={handleAddExpense} style={styles.colForm}>
           <input
             style={styles.input}
-            placeholder="What was it? (e.g. Hofer groceries)"
+            placeholder="What was it? (e.g. Hofer groceries, X's item)"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
           />
@@ -540,7 +577,14 @@ export default function App() {
             <select
               style={styles.input}
               value={paidBy}
-              onChange={(e) => setPaidBy(e.target.value)}
+              onChange={(e) => {
+                const nextPayer = e.target.value;
+                setPaidBy(nextPayer);
+                if (owedBy === nextPayer) {
+                  const fallback = group.members.find((m) => m !== nextPayer) || '';
+                  setOwedBy(fallback);
+                }
+              }}
             >
               {group.members.map((m) => (
                 <option key={m} value={m}>
@@ -549,6 +593,49 @@ export default function App() {
               ))}
             </select>
           </div>
+
+          {/* Equal split vs Full amount for one person */}
+          <div style={styles.modeToggle}>
+            <button
+              type="button"
+              onClick={() => setSplitMode('equal')}
+              style={{
+                ...styles.modeBtn,
+                background: splitMode === 'equal' ? '#eff6ff' : '#f8fafc',
+                borderColor: splitMode === 'equal' ? '#2563eb' : '#cbd5e1',
+                color: splitMode === 'equal' ? '#1d4ed8' : '#475569',
+              }}
+            >
+              Split Equally
+            </button>
+            <button
+              type="button"
+              onClick={() => setSplitMode('direct')}
+              style={{
+                ...styles.modeBtn,
+                background: splitMode === 'direct' ? '#eff6ff' : '#f8fafc',
+                borderColor: splitMode === 'direct' ? '#2563eb' : '#cbd5e1',
+                color: splitMode === 'direct' ? '#1d4ed8' : '#475569',
+              }}
+            >
+              Full For One Person
+            </button>
+          </div>
+
+          {splitMode === 'direct' && (
+            <select
+              style={styles.input}
+              value={owedBy}
+              onChange={(e) => setOwedBy(e.target.value)}
+            >
+              {directRecipients.map((m) => (
+                <option key={m} value={m}>
+                  Full amount for {m === currentUser ? `${m} (You)` : m}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button style={styles.primaryBtn} type="submit">+ Add Expense</button>
         </form>
       </section>
@@ -559,26 +646,43 @@ export default function App() {
         {settlements.length === 0 ? (
           <p style={styles.muted}>Everyone is settled up!</p>
         ) : (
-          settlements.map((s, idx) => (
-            <div key={idx} style={styles.settlementRow}>
-              <span>
-                <strong>{s.from === currentUser ? 'You' : s.from}</strong>{' '}
-                {s.from === currentUser ? 'owe' : 'owes'}{' '}
-                <strong>{s.to === currentUser ? 'You' : s.to}</strong>
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={styles.badge}>€{s.amount}</span>
-                <button
-                  type="button"
-                  onClick={() => handleSettleDebt(s.from, s.to, s.amount)}
-                  style={styles.settleBtn}
-                  title={`Record that ${s.from} paid ${s.to} €${s.amount}`}
-                >
-                  ✓ Paid
-                </button>
+          settlements.map((s, idx) => {
+            const key = `${s.from}->${s.to}`;
+            const inputVal = partialAmounts[key] ?? s.amount;
+            return (
+              <div key={idx} style={styles.settlementRow}>
+                <span>
+                  <strong>{s.from === currentUser ? 'You' : s.from}</strong>{' '}
+                  {s.from === currentUser ? 'owe' : 'owes'}{' '}
+                  <strong>{s.to === currentUser ? 'You' : s.to}</strong>{' '}
+                  <span style={styles.badge}>€{s.amount}</span>
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max={s.amountNum}
+                    value={inputVal}
+                    onChange={(e) =>
+                      setPartialAmounts((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                    style={styles.partialInput}
+                    aria-label={`Payment amount from ${s.from} to ${s.to}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSettleDebt(s.from, s.to, inputVal, s.amountNum)
+                    }
+                    style={styles.settleBtn}
+                  >
+                    ✓ Pay
+                  </button>
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </section>
 
@@ -592,6 +696,7 @@ export default function App() {
         ) : (
           group.expenses.map((exp) => {
             const isSettlement = exp.type === 'settlement';
+            const isDirect = !isSettlement && exp.splitMode === 'direct' && exp.owedBy;
             return (
               <div
                 key={exp.id}
@@ -607,12 +712,17 @@ export default function App() {
                     {isSettlement && (
                       <span style={styles.paymentPill}>Payment</span>
                     )}
+                    {isDirect && (
+                      <span style={styles.directPill}>Full for {exp.owedBy}</span>
+                    )}
                     {exp.title}
                   </div>
                   <div style={styles.muted}>
                     {isSettlement
                       ? `Settled by ${exp.paidBy} → ${exp.paidTo}`
-                      : `Paid by ${exp.paidBy}`}
+                      : isDirect
+                      ? `Paid by ${exp.paidBy} for ${exp.owedBy} (full amount)`
+                      : `Paid by ${exp.paidBy} (split equally)`}
                     {exp.addedBy ? ` · Logged by ${exp.addedBy}` : ''}
                   </div>
                   {exp.createdAt && (
@@ -783,6 +893,19 @@ const styles = {
     border: '1px solid #cbd5e1',
     fontSize: '0.95rem',
   },
+  modeToggle: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: '8px',
+  },
+  modeBtn: {
+    padding: '8px 10px',
+    borderRadius: '8px',
+    border: '1px solid #cbd5e1',
+    fontWeight: 600,
+    fontSize: '0.85rem',
+    cursor: 'pointer',
+  },
   primaryBtn: {
     padding: '11px',
     borderRadius: '8px',
@@ -805,18 +928,28 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: '8px',
     padding: '8px 0',
     borderBottom: '1px solid #f1f5f9',
   },
   badge: {
     background: '#dcfce7',
     color: '#166534',
-    padding: '4px 10px',
+    padding: '3px 8px',
     borderRadius: '8px',
     fontWeight: 700,
+    fontSize: '0.85rem',
+  },
+  partialInput: {
+    width: '72px',
+    padding: '4px 6px',
+    borderRadius: '6px',
+    border: '1px solid #cbd5e1',
+    fontSize: '0.85rem',
+    textAlign: 'right',
   },
   settleBtn: {
-    padding: '4px 10px',
+    padding: '5px 10px',
     borderRadius: '8px',
     border: '1px solid #2563eb',
     background: '#eff6ff',
@@ -829,6 +962,17 @@ const styles = {
     display: 'inline-block',
     background: '#dcfce7',
     color: '#166534',
+    fontSize: '0.7rem',
+    fontWeight: 700,
+    padding: '2px 6px',
+    borderRadius: '6px',
+    marginRight: '6px',
+    verticalAlign: 'middle',
+  },
+  directPill: {
+    display: 'inline-block',
+    background: '#fef3c7',
+    color: '#92400e',
     fontSize: '0.7rem',
     fontWeight: 700,
     padding: '2px 6px',
