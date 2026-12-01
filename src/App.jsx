@@ -15,6 +15,20 @@ function getRoomCodeFromUrl() {
   return params.get('room') || localStorage.getItem('splitmate_last_room') || '';
 }
 
+function formatNow() {
+  const now = new Date();
+  const date = now.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  const time = now.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return `${date} · ${time}`;
+}
+
 export default function App() {
   const [roomCode, setRoomCode] = useState(getRoomCodeFromUrl);
   const [group, setGroup] = useState(null);
@@ -73,7 +87,7 @@ export default function App() {
     setLoading(false);
   }, []);
 
-  // Initial load + realtime subscription for live updates across devices
+  // Initial load + realtime subscription
   useEffect(() => {
     if (!roomCode) {
       setLoading(false);
@@ -108,7 +122,6 @@ export default function App() {
     };
   }, [roomCode, fetchGroup]);
 
-  // Keep default payer aligned with identified user
   useEffect(() => {
     if (currentUser && group?.members.includes(currentUser)) {
       setPaidBy(currentUser);
@@ -126,7 +139,7 @@ export default function App() {
   };
 
   const saveGroupToDb = async (updatedGroup) => {
-    setGroup(updatedGroup); // Optimistic UI update
+    setGroup(updatedGroup);
     const { error } = await supabase
       .from('groups')
       .update({
@@ -217,24 +230,14 @@ export default function App() {
     const value = parseFloat(amount);
     if (!title.trim() || isNaN(value) || value <= 0 || !paidBy) return;
 
-    const now = new Date();
-    const formattedDate = now.toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
-    const formattedTime = now.toLocaleTimeString('en-GB', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
     const newExpense = {
       id: Date.now(),
+      type: 'expense',
       title: title.trim(),
       amount: value,
       paidBy,
       addedBy: currentUser,
-      createdAt: `${formattedDate} · ${formattedTime}`,
+      createdAt: formatNow(),
     };
 
     await saveGroupToDb({
@@ -243,6 +246,28 @@ export default function App() {
     });
     setTitle('');
     setAmount('');
+  };
+
+  // Record a direct payment between two members
+  const handleSettleDebt = async (fromPerson, toPerson, amountStr) => {
+    const value = parseFloat(amountStr);
+    if (isNaN(value) || value <= 0) return;
+
+    const settlementEntry = {
+      id: Date.now(),
+      type: 'settlement',
+      title: `${fromPerson} paid ${toPerson}`,
+      amount: value,
+      paidBy: fromPerson,
+      paidTo: toPerson,
+      addedBy: currentUser,
+      createdAt: formatNow(),
+    };
+
+    await saveGroupToDb({
+      ...group,
+      expenses: [settlementEntry, ...group.expenses],
+    });
   };
 
   const handleDeleteExpense = async (id) => {
@@ -398,15 +423,28 @@ export default function App() {
     );
   }
 
-  // SCREEN 3: Main Dashboard & Live Expense History
-  const totalSpent = group.expenses.reduce((sum, e) => sum + e.amount, 0);
+  // SCREEN 3: Main Dashboard & Live History
+  const realExpenses = group.expenses.filter((e) => e.type !== 'settlement');
+  const settlementsLog = group.expenses.filter((e) => e.type === 'settlement');
+
+  const totalSpent = realExpenses.reduce((sum, e) => sum + e.amount, 0);
   const equalShare = group.members.length > 0 ? totalSpent / group.members.length : 0;
 
   const balances = group.members.map((person) => {
-    const paid = group.expenses
+    const paidForExpenses = realExpenses
       .filter((exp) => exp.paidBy === person)
       .reduce((sum, exp) => sum + exp.amount, 0);
-    return { person, paid, net: paid - equalShare };
+
+    const settlementsSent = settlementsLog
+      .filter((s) => s.paidBy === person)
+      .reduce((sum, s) => sum + s.amount, 0);
+
+    const settlementsReceived = settlementsLog
+      .filter((s) => s.paidTo === person)
+      .reduce((sum, s) => sum + s.amount, 0);
+
+    const net = paidForExpenses - equalShare + settlementsSent - settlementsReceived;
+    return { person, net };
   });
 
   const myBalance = balances.find((b) => b.person === currentUser)?.net || 0;
@@ -528,44 +566,74 @@ export default function App() {
                 {s.from === currentUser ? 'owe' : 'owes'}{' '}
                 <strong>{s.to === currentUser ? 'You' : s.to}</strong>
               </span>
-              <span style={styles.badge}>€{s.amount}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={styles.badge}>€{s.amount}</span>
+                <button
+                  type="button"
+                  onClick={() => handleSettleDebt(s.from, s.to, s.amount)}
+                  style={styles.settleBtn}
+                  title={`Record that ${s.from} paid ${s.to} €${s.amount}`}
+                >
+                  ✓ Paid
+                </button>
+              </div>
             </div>
           ))
         )}
       </section>
 
-      {/* Expense History */}
+      {/* Expense & Payment History */}
       <section style={styles.card}>
         <h2 style={styles.sectionTitle}>
-          Expense History ({group.expenses.length})
+          History ({group.expenses.length})
         </h2>
         {group.expenses.length === 0 ? (
-          <p style={styles.muted}>No expenses recorded yet.</p>
+          <p style={styles.muted}>No expenses or payments recorded yet.</p>
         ) : (
-          group.expenses.map((exp) => (
-            <div key={exp.id} style={styles.expenseRow}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{exp.title}</div>
-                <div style={styles.muted}>
-                  Paid by <strong>{exp.paidBy}</strong>
-                  {exp.addedBy ? ` · Added by ${exp.addedBy}` : ''}
+          group.expenses.map((exp) => {
+            const isSettlement = exp.type === 'settlement';
+            return (
+              <div
+                key={exp.id}
+                style={{
+                  ...styles.expenseRow,
+                  background: isSettlement ? '#f0fdf4' : 'transparent',
+                  padding: isSettlement ? '10px 8px' : '10px 0',
+                  borderRadius: isSettlement ? '8px' : 0,
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600 }}>
+                    {isSettlement && (
+                      <span style={styles.paymentPill}>Payment</span>
+                    )}
+                    {exp.title}
+                  </div>
+                  <div style={styles.muted}>
+                    {isSettlement
+                      ? `Settled by ${exp.paidBy} → ${exp.paidTo}`
+                      : `Paid by ${exp.paidBy}`}
+                    {exp.addedBy ? ` · Logged by ${exp.addedBy}` : ''}
+                  </div>
+                  {exp.createdAt && (
+                    <div style={styles.timestamp}>{exp.createdAt}</div>
+                  )}
                 </div>
-                {exp.createdAt && (
-                  <div style={styles.timestamp}>{exp.createdAt}</div>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <strong style={{ color: isSettlement ? '#166534' : '#0f172a' }}>
+                    €{exp.amount.toFixed(2)}
+                  </strong>
+                  <button
+                    onClick={() => handleDeleteExpense(exp.id)}
+                    style={styles.deleteBtn}
+                    title="Delete entry"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <strong>€{exp.amount.toFixed(2)}</strong>
-                <button
-                  onClick={() => handleDeleteExpense(exp.id)}
-                  style={styles.deleteBtn}
-                  title="Delete expense"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </section>
 
@@ -747,11 +815,31 @@ const styles = {
     borderRadius: '8px',
     fontWeight: 700,
   },
+  settleBtn: {
+    padding: '4px 10px',
+    borderRadius: '8px',
+    border: '1px solid #2563eb',
+    background: '#eff6ff',
+    color: '#1d4ed8',
+    fontWeight: 600,
+    fontSize: '0.8rem',
+    cursor: 'pointer',
+  },
+  paymentPill: {
+    display: 'inline-block',
+    background: '#dcfce7',
+    color: '#166534',
+    fontSize: '0.7rem',
+    fontWeight: 700,
+    padding: '2px 6px',
+    borderRadius: '6px',
+    marginRight: '6px',
+    verticalAlign: 'middle',
+  },
   expenseRow: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: '10px 0',
     borderBottom: '1px solid #f1f5f9',
   },
   deleteBtn: {
